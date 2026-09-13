@@ -233,6 +233,52 @@ def test_reactive_skip_value_return(lazy):
     P.integer = 3
     assert i.rx.value == 3
 
+
+def test_reactive_error_propagates_as_value():
+    def fail(value):
+        raise ValueError(f"bad {value}")
+
+    source = rx(1, error_mode="propagate")
+    failed = source.rx.pipe(fail)
+    downstream = failed + 1
+
+    assert isinstance(failed.rx.value, param.ReactiveError)
+    assert not failed.rx.value
+    assert str(failed.rx.value) == "bad 1"
+    assert failed.rx.value.exception.args == ("bad 1",)
+    assert failed.rx.value.node() is failed
+    assert downstream.rx.value is failed.rx.value
+    assert failed.rx.error is failed.rx.value
+
+
+def test_reactive_error_default_raises():
+    def fail(value):
+        raise ValueError(f"bad {value}")
+
+    failed = rx(1, lazy=True).rx.pipe(fail)
+    with pytest.raises(ValueError, match="bad 1"):
+        failed.rx.value
+    assert isinstance(failed.rx.error, ValueError)
+
+
+def test_reactive_error_mode_is_validated():
+    with pytest.raises(ValueError, match="error_mode"):
+        rx(1, error_mode="ignore")
+
+
+def test_reactive_error_process_failures():
+    def fail(value):
+        raise ValueError(f"bad {value}")
+
+    source = rx(1, error_mode="propagate")
+    failed = source.rx.pipe(fail)
+    handled = failed.rx.pipe(
+        lambda error: error.exception.args[0], process_failures=True
+    )
+
+    assert handled.rx.value == "bad 1"
+    assert handled.rx.error is None
+
 @pytest.mark.parametrize('lazy', [False, True])
 def test_reactive_pipeline_reflect_param_value(lazy):
     P = Parameters(integer=1)
@@ -677,6 +723,533 @@ def test_reactive_resolve_recursive(lazy):
     assert resolved_prx.rx.value == 'string'
     assert changes == [4, 3.14, 'string']
 
+def test_reactive_awaiting_sync_expression():
+    expr = rx(1) + 2
+
+    assert expr.rx.value == 3
+    assert not expr.rx.awaiting
+
+def test_reactive_awaiting_on_parameter():
+    class P(param.Parameterized):
+        a = param.Number(default=1)
+
+    assert not P().param.a.rx.awaiting
+
+def test_reactive_awaiting_skip_is_not_awaiting():
+    def maybe(value):
+        if value < 5:
+            raise Skip
+        return value
+
+    expr = rx(0).rx.pipe(maybe)
+
+    assert expr.rx.value != 0
+    assert expr._skipped
+    assert not expr.rx.awaiting
+
+async def test_reactive_awaiting_async_pipe():
+    async def async_func(value):
+        await asyncio.sleep(0.02)
+        return value + 2
+
+    expr = rx(0).rx.pipe(async_func)
+
+    assert expr.rx.value is param.Undefined
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 2)
+    assert not expr.rx.awaiting
+
+async def test_reactive_awaiting_not_scheduled_until_requested():
+    """
+    Reading awaiting must not itself schedule a resolution, so an expression
+    whose value has never been requested is not awaiting.
+    """
+    async def async_func(value):
+        await asyncio.sleep(0.02)
+        return value + 2
+
+    expr = rx(0).rx.pipe(async_func)
+
+    assert not expr.rx.awaiting
+    assert expr.rx.value is param.Undefined
+    assert expr.rx.awaiting
+
+async def test_reactive_awaiting_visible_downstream_of_async_node():
+    async def async_func(value):
+        await asyncio.sleep(0.02)
+        return value + 2
+
+    expr = rx(0).rx.pipe(async_func) + 10
+
+    assert expr.rx.value is param.Undefined
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 12)
+    assert not expr.rx.awaiting
+
+
+async def test_reactive_awaiting_subscript_skips_until_async_node_settles():
+    async def async_func():
+        await asyncio.sleep(0.02)
+        return {'value': 42}
+
+    expr = rx(async_func)['value']
+
+    assert expr.rx.value is param.Undefined
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 42)
+    assert not expr.rx.awaiting
+
+
+async def test_reactive_awaiting_subscript_argument_skips_until_async_node_settles():
+    async def async_func():
+        await asyncio.sleep(0.02)
+        return {'value': 42}
+
+    source = rx(async_func)
+    expr = source[rx('value')]
+
+    assert expr.rx.value is param.Undefined
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 42)
+    assert not expr.rx.awaiting
+
+
+async def test_reactive_awaiting_on_recompute():
+    async def async_func(value):
+        await asyncio.sleep(0.02)
+        return value + 2
+
+    number = rx(0)
+    expr = number.rx.pipe(async_func) + 10
+    expr.rx.watch()
+
+    await async_wait_until(lambda: expr.rx.value == 12)
+    assert not expr.rx.awaiting
+
+    number.rx.value = 5
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 17)
+    assert not expr.rx.awaiting
+
+async def test_reactive_awaiting_through_operation_argument():
+    """An rx passed as an operation argument is upstream of the operation."""
+    async def async_func(value):
+        await asyncio.sleep(0.02)
+        return value + 2
+
+    inner = rx(0).rx.pipe(async_func)
+    expr = rx(100) + inner
+
+    # Requesting the value schedules the inner resolve
+    unsettled = expr.rx.value
+
+    assert unsettled != 102
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 102)
+    assert not expr.rx.awaiting
+
+async def test_reactive_awaiting_branching_pipeline():
+    async def async_func(value):
+        await asyncio.sleep(0.02)
+        return value + 2
+
+    base = rx(0).rx.pipe(async_func)
+    branch1 = base + 100
+    branch2 = base + 200
+
+    assert branch1.rx.value is param.Undefined
+    assert branch2.rx.value is param.Undefined
+    assert branch1.rx.awaiting
+    assert branch2.rx.awaiting
+    await async_wait_until(lambda: branch1.rx.value == 102)
+    await async_wait_until(lambda: branch2.rx.value == 202)
+    assert not branch1.rx.awaiting
+    assert not branch2.rx.awaiting
+
+async def test_reactive_awaiting_async_gen_settles_per_emission():
+    async def gen(value):
+        yield value + 1
+        await asyncio.sleep(0.1)
+        yield value + 2
+
+    expr = rx(0).rx.pipe(gen)
+
+    assert expr.rx.value is param.Undefined
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 1, interval=10)
+    assert not expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 2)
+    assert not expr.rx.awaiting
+
+async def test_reactive_awaiting_root_async_func():
+    """
+    A coroutine function passed to rx as the object is held on a parameter and
+    resolved by the reference machinery rather than as an operation, so its
+    settlement is tracked there.
+    """
+    async def async_func():
+        await asyncio.sleep(0.02)
+        return 2
+
+    expr = rx(async_func) + 2
+
+    assert expr.rx.value is param.Undefined
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 4)
+    assert not expr.rx.awaiting
+
+async def test_reactive_awaiting_root_async_func_on_recompute():
+    async def async_func(i):
+        await asyncio.sleep(0.02)
+        return i * 10
+
+    number = rx(1)
+    expr = rx(bind(async_func, number)) + 1
+
+    await async_wait_until(lambda: expr.rx.value == 11)
+    assert not expr.rx.awaiting
+
+    number.rx.value = 5
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 51)
+    assert not expr.rx.awaiting
+
+async def test_reactive_awaiting_root_gen_settles_per_emission():
+    def gen():
+        yield 1
+        time.sleep(0.1)
+        yield 2
+
+    expr = rx(gen) + 100
+
+    assert expr.rx.value is param.Undefined
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 101, interval=10)
+    assert not expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 102)
+    assert not expr.rx.awaiting
+
+async def test_reactive_awaiting_async_ref_on_parameterized():
+    """An async ref on a Parameterized feeding an expression is tracked too."""
+    class P(param.Parameterized):
+        value = param.Parameter(default=0, allow_refs=True)
+
+    async def async_func():
+        await asyncio.sleep(0.02)
+        return 7
+
+    p = P()
+    expr = p.param.value.rx() + 1
+    expr.rx.watch()
+
+    assert expr.rx.value == 1
+    assert not expr.rx.awaiting
+
+    p.value = async_func
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 8)
+    assert not expr.rx.awaiting
+
+def test_reactive_awaiting_sync_ref_never_awaits():
+    class P(param.Parameterized):
+        source = param.Number(default=1)
+        target = param.Number(default=0, allow_refs=True)
+
+    p = P()
+    p.target = p.param.source
+    expr = p.param.target.rx() + 1
+
+    assert not expr.rx.awaiting
+    p.source = 5
+    assert not expr.rx.awaiting
+    assert expr.rx.value == 6
+
+async def test_reactive_awaiting_settles_when_async_ref_yields_nothing():
+    """A resolution that never produces a value must not stay in flight."""
+    def gen():
+        return
+        yield  # pragma: no cover
+
+    expr = rx(gen) + 100
+
+    assert expr.rx.value is param.Undefined
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: not expr.rx.awaiting)
+
+def test_reactive_stale_until_first_evaluation():
+    expr = rx(1) + 2
+
+    assert expr.rx.stale
+    assert expr.rx.value == 3
+    assert not expr.rx.stale
+
+def test_reactive_stale_on_parameter():
+    class P(param.Parameterized):
+        a = param.Number(default=1)
+
+    assert not P().param.a.rx.stale
+
+def test_reactive_stale_on_input_change():
+    number = rx(1)
+    expr = number + 2
+
+    assert expr.rx.value == 3
+    assert not expr.rx.stale
+
+    number.rx.value = 5
+    assert expr.rx.stale
+    assert expr.rx.value == 7
+    assert not expr.rx.stale
+
+def test_reactive_stale_visible_downstream():
+    """An expression downstream of a stale one is itself stale."""
+    number = rx(1)
+    upstream = number + 2
+    downstream = upstream * 2
+
+    assert downstream.rx.value == 6
+    assert not upstream.rx.stale
+    assert not downstream.rx.stale
+
+    number.rx.value = 5
+    assert upstream.rx.stale
+    assert downstream.rx.stale
+
+    # Resolving the upstream expression does not update the downstream one
+    assert upstream.rx.value == 7
+    assert not upstream.rx.stale
+    assert downstream.rx.stale
+
+def test_reactive_stale_on_bound_function_input_change():
+    class P(param.Parameterized):
+        a = param.Number(default=1)
+
+    p = P()
+    expr = rx(bind(lambda a: a + 1, p.param.a)) + 1
+
+    assert expr.rx.value == 3
+    assert not expr.rx.stale
+
+    p.a = 5
+    assert expr.rx.stale
+    assert expr.rx.value == 7
+    assert not expr.rx.stale
+
+def test_reactive_stale_through_operation_argument():
+    number = rx(1)
+    inner = number + 1
+    expr = rx(100) + inner
+
+    assert expr.rx.value == 102
+    assert not expr.rx.stale
+
+    number.rx.value = 5
+    assert expr.rx.stale
+    assert expr.rx.value == 106
+    assert not expr.rx.stale
+
+def test_reactive_stale_not_evaluated_when_read():
+    """Reading stale must not itself resolve the expression."""
+    calls = []
+
+    def count(value):
+        calls.append(value)
+        return value
+
+    expr = rx(1).rx.pipe(count)
+
+    assert expr.rx.stale
+    assert calls == []
+    assert expr.rx.value == 1
+    assert calls == [1]
+
+async def test_reactive_stale_while_async_operation_in_flight():
+    """
+    An async operation is stale from the moment its inputs change until it has
+    produced a value, i.e. scheduling it does not make it up to date.
+    """
+    async def async_func(value):
+        await asyncio.sleep(0.02)
+        return value + 2
+
+    expr = rx(0).rx.pipe(async_func) + 10
+
+    assert expr.rx.stale
+    assert expr.rx.value is param.Undefined
+    assert expr.rx.stale
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 12)
+    assert not expr.rx.stale
+    assert not expr.rx.awaiting
+
+async def test_reactive_stale_on_async_recompute():
+    async def async_func(value):
+        await asyncio.sleep(0.02)
+        return value + 2
+
+    number = rx(0)
+    expr = number.rx.pipe(async_func) + 10
+    expr.rx.watch()
+
+    await async_wait_until(lambda: expr.rx.value == 12)
+    assert not expr.rx.stale
+
+    number.rx.value = 5
+    assert expr.rx.stale
+    assert expr.rx.awaiting
+    await async_wait_until(lambda: expr.rx.value == 17)
+    assert not expr.rx.stale
+
+async def test_reactive_stale_while_async_ref_in_flight():
+    class P(param.Parameterized):
+        value = param.Parameter(default=0, allow_refs=True)
+
+    async def async_func():
+        await asyncio.sleep(0.02)
+        return 7
+
+    p = P()
+    expr = p.param.value.rx() + 1
+    expr.rx.watch()
+
+    assert expr.rx.value == 1
+    assert not expr.rx.stale
+
+    p.value = async_func
+    assert expr.rx.stale
+    await async_wait_until(lambda: expr.rx.value == 8)
+    assert not expr.rx.stale
+
+async def test_reactive_stale_branching_pipeline():
+    number = rx(1)
+    base = number + 1
+    branch1 = base + 100
+    branch2 = base + 200
+
+    assert branch1.rx.value == 102
+    assert branch2.rx.value == 202
+    assert not branch1.rx.stale
+    assert not branch2.rx.stale
+
+    number.rx.value = 5
+    assert branch1.rx.stale
+    assert branch2.rx.stale
+
+    assert branch1.rx.value == 106
+    assert not branch1.rx.stale
+    assert branch2.rx.stale
+
+def test_reactive_stale_skip_keeps_previous_value():
+    """A skipped operation deliberately keeps its value, so it is not stale."""
+    def maybe(value):
+        if value < 5:
+            raise Skip
+        return value
+
+    number = rx(10)
+    expr = number.rx.pipe(maybe)
+
+    assert expr.rx.value == 10
+    assert not expr.rx.stale
+
+    number.rx.value = 0
+    assert expr.rx.stale
+    assert expr.rx.value == 10
+    assert not expr.rx.stale
+
+def test_reactive_stale_gated_by_when_ignores_upstream_change():
+    """
+    A gated expression reflects its inputs as of the last gate event, so an
+    upstream change alone does not make it stale.
+    """
+    class State(param.Parameterized):
+        submit = param.Event()
+
+    state = State()
+    number = rx(1)
+    gated = (number + 1).rx.when(state.param.submit)
+
+    assert gated.rx.value == 2
+    assert not gated.rx.stale
+
+    number.rx.value = 10
+    assert not gated.rx.stale
+    assert gated.rx.value == 2
+
+    state.submit = True
+    assert gated.rx.stale
+    assert gated.rx.value == 11
+    assert not gated.rx.stale
+
+def test_reactive_stale_downstream_of_when_gate():
+    class State(param.Parameterized):
+        submit = param.Event()
+
+    state = State()
+    number = rx(1)
+    expr = (number + 1).rx.when(state.param.submit) + 100
+
+    assert expr.rx.value == 102
+    assert not expr.rx.stale
+
+    number.rx.value = 10
+    assert not expr.rx.stale
+
+    state.submit = True
+    assert expr.rx.stale
+    assert expr.rx.value == 111
+    assert not expr.rx.stale
+
+def test_reactive_stale_where_tracks_selected_branch_only():
+    condition = rx(True)
+    x = rx('x')
+    y = rx('y')
+    expr = condition.rx.where(x, y).rx() + '!'
+
+    assert expr.rx.value == 'x!'
+    assert not expr.rx.stale
+
+    # The unselected branch cannot change the value
+    y.rx.value = 'y2'
+    assert not expr.rx.stale
+
+    x.rx.value = 'x2'
+    assert expr.rx.stale
+    assert expr.rx.value == 'x2!'
+    assert not expr.rx.stale
+
+    condition.rx.value = False
+    assert expr.rx.stale
+    assert expr.rx.value == 'y2!'
+    assert not expr.rx.stale
+
+def test_reactive_stale_on_bound_function():
+    """A bound function evaluates on every read, so it never holds a stale value."""
+    class P(param.Parameterized):
+        a = param.Number(default=1)
+
+    p = P()
+    fn = bind(lambda a: a + 1, p.param.a)
+
+    assert not fn.rx.stale
+    assert fn.rx.value == 2
+    assert not fn.rx.stale
+
+    p.a = 5
+    assert not fn.rx.stale
+    assert fn.rx.value == 6
+
+def test_reactive_upstream_walk_terminates_on_reused_input():
+    a = rx(1)
+    b = a + 1
+    expr = b + a
+
+    nodes = list(expr._upstream())
+
+    assert expr.rx.value == 3
+    assert len(nodes) == len({id(node) for node in nodes})
+    assert any(node is expr for node in nodes)
+
 @pytest.mark.parametrize('lazy', [False, True])
 async def test_reactive_async_func(lazy):
     async def async_func():
@@ -946,6 +1519,29 @@ def test_reactive_skip_value_does_not_notify_watcher():
     assert items == [3]
     assert i.rx.value == 3
 
+
+def test_reactive_skip_value_does_not_notify_later_watchers():
+    """A skipped resolution must remain skipped for every watcher reread."""
+    P = Parameters(integer=1)
+
+    def skip_values(v):
+        if v % 2 == 0:
+            return Skip
+        return v * 10
+
+    i = rx(P.param.integer).rx.pipe(skip_values)
+    first, second, third = [], [], []
+    i.rx.watch(first.append)
+    i.rx.watch(second.append)
+    i.rx.watch(third.append)
+
+    assert i.rx.value == 10
+    P.integer = 2
+    assert first == second == third == []
+
+    P.integer = 3
+    assert first == second == third == [30]
+
 async def test_reactive_async_ref_not_synced_while_awaiting():
     class Ref(param.Parameterized):
         value = param.Integer(default=0, allow_refs=True)
@@ -1194,6 +1790,24 @@ async def test_async_shared_rx_branch_after_settling_resolves():
     irx.rx.value = 3
     await async_wait_until(lambda: first.rx.value == 6)
 
+
+async def test_async_shared_rx_branch_does_not_republish_previous_value():
+    """An async branch must not notify later watchers with its prior value."""
+    irx = rx(1)
+    node = irx.rx.pipe(_pair)
+    branch = node[0]
+    first, second, third = [], [], []
+    branch.rx.watch(first.append)
+    branch.rx.watch(second.append)
+    branch.rx.watch(third.append)
+
+    branch.rx.value
+    await async_wait_until(lambda: first == second == third == [2])
+
+    irx.rx.value = 3
+    await async_wait_until(lambda: first == [2, 6])
+    await async_wait_until(lambda: second == [2, 6] and third == [2, 6])
+
 async def test_async_shared_rx_branch_while_awaiting_resolves():
     irx = rx(1)
     node = irx.rx.pipe(_pair)
@@ -1202,6 +1816,40 @@ async def test_async_shared_rx_branch_while_awaiting_resolves():
     first = node[0]
     assert first.rx.value is param.Undefined
     await async_wait_until(lambda: first.rx.value == 2)
+
+def test_async_shared_rx_branch_does_not_resolve_on_creation():
+    """Branching an async node must not compute to seed the mirror."""
+    calls = []
+
+    async def counted_pair(value):
+        calls.append(value)
+        await asyncio.sleep(0.02)
+        return (value * 2, value * 3)
+
+    node = rx(1).rx.pipe(counted_pair)
+    first, second = node[0], node[1]
+    assert calls == []
+
+    # Reading drives the compute; with no running loop async_executor runs it
+    # to completion, so both branches resolve off the one call.
+    assert first.rx.value == 2
+    assert second.rx.value == 3
+    assert calls == [1]
+
+def test_shared_rx_branch_still_reuses_a_synchronous_input():
+    """The synchronous mirror keeps its value, so branches share one compute."""
+    calls = []
+
+    def counted_pair(value):
+        calls.append(value)
+        return (value * 2, value * 3)
+
+    node = rx(1).rx.pipe(counted_pair)
+    first, second = node[0], node[1]
+    assert (first.rx.value, second.rx.value) == (2, 3)
+    assert calls == [1]
+
+
 
 async def test_async_shared_rx_branch_before_resolving_resolves():
     irx = rx(1)
@@ -1511,3 +2159,184 @@ def test_reactive_function_rooted_nodes_do_not_accumulate(factory):
         del owner
     gc.collect()
     assert all(ref() is None for ref in refs)
+
+# .rx.meta
+
+def test_reactive_meta_starts_empty():
+    n = rx(1)
+    assert n.rx.meta == {}
+
+
+def test_reactive_meta_not_inherited_by_operation():
+    n = rx(1)
+    n.rx.meta['k'] = 'v'
+    derived = n + 10
+    assert derived.rx.meta == {}
+    assert n.rx.meta == {'k': 'v'}
+
+
+def test_reactive_meta_not_inherited_by_attribute_access():
+    n = rx('hello')
+    n.rx.meta['k'] = 'v'
+    derived = n.upper
+    assert derived.rx.meta == {}
+
+
+def test_reactive_meta_not_inherited_by_prev_chain():
+    n = rx(1)
+    n.rx.meta['k'] = 'v'
+    piped = n.rx.pipe(lambda x: x + 1)
+    assert piped.rx.meta == {}
+    assert n.rx.meta == {'k': 'v'}
+
+
+def test_reactive_meta_not_inherited_by_branch():
+    n = rx((1, 2))
+    n.rx.meta['k'] = 'v'
+    first, second = n[0], n[1]
+    assert first.rx.meta == {}
+    assert second.rx.meta == {}
+    assert n.rx.meta == {'k': 'v'}
+
+
+def test_reactive_meta_survives_own_invalidation_and_recompute():
+    p = Parameters()
+    n = rx(p.param.integer)
+    n.rx.meta['k'] = 'v'
+    assert n.rx.value == 7
+    p.integer = 42
+    assert n.rx.value == 42
+    assert n.rx.meta == {'k': 'v'}
+
+
+def test_reactive_meta_mutation_does_not_dirty_or_notify():
+    n = rx(1)
+    n.rx.value  # resolve so the node starts out clean
+    watched = []
+    n.rx.watch(watched.append)
+    generation = n._resolve_generation
+    dirty = n._dirty
+
+    n.rx.meta['k'] = 'v'
+
+    assert n._dirty == dirty
+    assert n._resolve_generation == generation
+    assert watched == []
+
+
+def test_reactive_meta_not_available_on_parameter_rx():
+    p = Parameters()
+    with pytest.raises(AttributeError, match="only available on `rx` nodes"):
+        p.param.integer.rx.meta
+
+
+# register_accessor laziness
+
+@pytest.fixture
+def clean_accessors():
+    before = dict(rx._accessors)
+    try:
+        yield
+    finally:
+        rx._accessors.clear()
+        rx._accessors.update(before)
+
+
+def test_reactive_accessor_name_not_turned_into_getattr_operation(clean_accessors):
+    rx.register_accessor('my_accessor', lambda node: 'accessor-value')
+
+    n = rx('a string with a my_accessor-like attribute? no.')
+    assert n.my_accessor == 'accessor-value'
+
+
+async def test_reactive_accessor_name_not_turned_into_getattr_operation_when_undefined(clean_accessors):
+    async def body(x):
+        await asyncio.sleep(0.05)
+        return x * 2
+
+    rx.register_accessor('my_accessor', lambda node: 'accessor-value')
+
+    n = rx(0).rx.pipe(body)
+    assert n._current is param.Undefined
+    assert n.my_accessor == 'accessor-value'
+
+    await async_wait_until(lambda: n.rx.value == 0)
+
+
+def test_reactive_dir_lists_registered_accessor_names(clean_accessors):
+    rx.register_accessor('my_accessor', lambda node: node, predicate=lambda value: isinstance(value, int))
+
+    n = rx(1)
+    assert 'my_accessor' in dir(n)
+    # Still listed once it has actually been instantiated.
+    n.my_accessor
+    assert 'my_accessor' in dir(n)
+
+
+def test_reactive_dir_does_not_list_accessor_when_predicate_fails(clean_accessors):
+    rx.register_accessor('my_accessor', lambda node: node, predicate=lambda value: isinstance(value, str))
+
+    n = rx(1)
+    assert 'my_accessor' not in dir(n)
+
+def test_reactive_register_accessor_predicate_not_evaluated_at_construction(clean_accessors):
+    predicate_calls = []
+
+    def predicate(value):
+        predicate_calls.append(value)
+        return False
+
+    rx.register_accessor('my_accessor', lambda node: node, predicate=predicate)
+
+    rx(1) + 1
+
+    assert predicate_calls == []
+
+
+async def test_reactive_register_accessor_does_not_resolve_async_node_at_construction(clean_accessors):
+    calls = []
+
+    async def body(x):
+        calls.append(x)
+        await asyncio.sleep(0.01)
+        return x * 2
+
+    rx.register_accessor('my_accessor', lambda node: node, predicate=lambda value: False)
+
+    rx(1).rx.pipe(body)
+    await asyncio.sleep(0.1)
+
+    assert calls == []
+
+
+def test_reactive_accessor_installed_lazily_on_first_access(clean_accessors):
+    installed_for = []
+
+    def accessor(node):
+        installed_for.append(node)
+        return 'accessor-value'
+
+    rx.register_accessor('my_accessor', accessor, predicate=lambda value: isinstance(value, int))
+
+    n = rx(1)
+    assert installed_for == []
+
+    assert n.my_accessor == 'accessor-value'
+    assert installed_for == [n]
+
+    # Cached on the instance: accessing again does not re-instantiate.
+    assert n.my_accessor == 'accessor-value'
+    assert installed_for == [n]
+
+
+def test_reactive_accessor_installed_when_value_later_matches_predicate(clean_accessors):
+    rx.register_accessor(
+        'my_accessor', lambda node: 'matched', predicate=lambda value: isinstance(value, str)
+    )
+
+    n = rx(1)
+    with pytest.raises(AttributeError):
+        n.my_accessor
+
+    n.rx.value = 'a string now'
+    assert n.my_accessor == 'matched'
