@@ -13,46 +13,43 @@
    bind
 ```
 
+## `current_node`
+
+```{eval-rst}
+.. autosummary::
+   :toctree: generated/
+
+   current_node
+```
+
+## `collect`
+
+```{eval-rst}
+.. autosummary::
+   :toctree: generated/
+
+   collect
+```
+
 ## `rx`
 
 `rx` allows wrapping objects and then operating on them interactively while recording any operations applied to them.
 
-### Error handling
+`==` and `!=` build a comparison expression rather than compare identity, but `rx`
+instances are still hashable by identity, so a node can be used as a `dict` key or
+`set` member.
 
-By default, exceptions raised while evaluating an expression are cached and
-re-raised when the expression is read. Pass `error_mode="propagate"` when
-constructing an expression to represent failures as falsy {py:class}`ReactiveError`
-values instead:
+See the [Reactive Expressions user guide](../../user_guide/Reactive_Expressions.ipynb)
+for error handling (`error_mode`, `ReactiveError`, `.rx.error`, `.rx.label`,
+`process_failures`), `.rx.overrides` for masking an input, `.rx.meta` and
+`current_node` for per-node caching and provenance, `.rx.upstream`/
+`.rx.downstream` for walking the pipeline graph, and `.rx.watch`/
+`.rx.unwatch`/`.rx.dispose` for an expression's lifecycle.
 
-```python
-import param
-
-def divide(value):
-    return 10 / value
-
-value = param.rx(0, error_mode="propagate")
-result = value.rx.pipe(divide)
-
-isinstance(result.rx.value, param.ReactiveError)  # True
-str(result.rx.value)                      # "division by zero"
-result.rx.error is result.rx.value        # True
-```
-
-`ReactiveError` carries the original exception and a weak reference to the node that failed. Reactive
-operations receiving a `ReactiveError` pass it through without being called. Use
-`process_failures=True` with `.rx.pipe` when an operation should inspect or
-transform the failure:
-
-```python
-handled = result.rx.pipe(
-    lambda error: f"failed: {error.exception}",
-    process_failures=True,
-)
-handled.rx.value  # "failed: division by zero"
-```
-
-The `.rx.error` property returns the current `ReactiveError` or exception, and `None`
-for an expression without a failure.
+*New in version 2.5.0: `label`, `ReactiveError.label`, `.rx.label`,
+`process_failures` on `bind`, `.rx.dispose()`, `.rx.unwatch()`,
+`.rx.watch()` returning its watcher(s), `.rx.upstream()`,
+`.rx.downstream()`, and `collect`.*
 
 ```{eval-rst}
 .. autosummary::
@@ -61,6 +58,8 @@ for an expression without a failure.
    rx
    reactive_ops
    ReactiveError
+   InputOverrides
+   Collected
 ```
 
 These methods and properties are available under the `.rx` namespace of reactive expressions ({py:class}`rx`):
@@ -72,6 +71,7 @@ These methods and properties are available under the `.rx` namespace of reactive
    ~reactive_ops.and_
   ~reactive_ops.bool
   ~reactive_ops.buffer
+  ~reactive_ops.downstream
   ~reactive_ops.in_
   ~reactive_ops.is_
   ~reactive_ops.is_not
@@ -83,9 +83,15 @@ These methods and properties are available under the `.rx` namespace of reactive
   ~reactive_ops.resolve
   ~reactive_ops.set
   ~reactive_ops.updating
+  ~reactive_ops.upstream
   ~reactive_ops.when
   ~reactive_ops.where
-  ~reactive_ops.value
+   ~reactive_ops.value
    ~reactive_ops.watch
+   ~reactive_ops.unwatch
+   ~reactive_ops.dispose
    ~reactive_ops.error
+   ~reactive_ops.overrides
+   ~reactive_ops.label
+   ~reactive_ops.meta
 ```
