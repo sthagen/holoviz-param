@@ -1,9 +1,11 @@
 import asyncio
 import contextlib
+import functools
 import gc
 import math
 import operator
 import re
+import sys
 import time
 import weakref
 
@@ -154,6 +156,51 @@ class TestIndexingAndUfuncs:
         assert ufunc(rx(l)).rx.value == ufunc(l)
         array = np.ndarray([1, 2, 3])
         assert ufunc(rx(array)).rx.value == ufunc(array)
+
+class TestLazyDefault:
+
+    @pytest.fixture
+    def lazy_default(self, monkeypatch):
+        monkeypatch.setattr(param.reactive, 'lazy_default', True)
+
+    def test_reactive_lazy_default_off(self):
+        calls = []
+        b = rx(1).rx.pipe(lambda v: calls.append(v) or v)
+        b + 1
+        assert calls == [1]
+
+    def test_reactive_lazy_default_defers_chained_evaluation(self, lazy_default):
+        calls = []
+        b = rx(1).rx.pipe(lambda v: calls.append(v) or v * 10)
+        c = b + 1
+        assert calls == []
+        assert c.rx.value == 11
+        assert calls == [1]
+
+    def test_reactive_lazy_default_explicit_lazy_wins(self, lazy_default):
+        calls = []
+        b = rx(1, lazy=False).rx.pipe(lambda v: calls.append(v) or v)
+        b + 1
+        assert calls == [1]
+
+    def test_reactive_lazy_default_applies_to_param_and_bind_rx(self, lazy_default):
+        class P(param.Parameterized):
+            x = param.Integer(default=1)
+
+        p = P()
+        for root in (p.param.x.rx(), param.bind(lambda v: v, p.param.x).rx()):
+            calls = []
+            c = root.rx.pipe(lambda v: calls.append(v) or v) + 1
+            assert calls == []
+            assert c.rx.value == 2
+
+    def test_reactive_lazy_default_read_at_construction(self, lazy_default):
+        a = rx(1)
+        param.reactive.lazy_default = False
+        calls = []
+        a.rx.pipe(lambda v: calls.append(v) or v) + 1
+        assert calls == []
+
 
 class TestValueAssignment:
     """Setting and mutating the value of a root expression."""
@@ -318,6 +365,94 @@ class TestErrorHandling:
         root.rx.value = 2
         assert items == [error, 2]
         assert reader.rx.value == 2
+
+    def test_reactive_error_mode_operator_order_agrees(self):
+        def pos(v):
+            if v < 0:
+                raise ValueError("negative")
+            return v
+
+        raising_root = rx(1)
+        a = raising_root.rx.pipe(pos)
+        b = rx(1, error_mode='propagate').rx.pipe(pos)
+        ab, ba = a + b, b + a
+        assert ab._error_mode == ba._error_mode == 'propagate'
+
+        raising_root.rx.value = -1
+        assert isinstance(ab.rx.value, param.ReactiveError)
+        assert isinstance(ba.rx.value, param.ReactiveError)
+
+    def test_reactive_error_mode_from_keyword_input(self):
+        source = rx(1, error_mode='propagate')
+        node = rx(None).rx.pipe(lambda _, src: src, src=source)
+        assert node._error_mode == 'propagate'
+
+    def test_reactive_error_mode_raise_inputs_stay_raise(self):
+        assert (rx(1) + rx(2))._error_mode == 'raise'
+
+    def test_reactive_error_mode_lifted_call_from_argument(self):
+        def pos(v):
+            if v < 0:
+                raise ValueError("negative")
+            return v
+
+        node = rx(pos)(rx(-1, error_mode='propagate'))
+        assert node._error_mode == 'propagate'
+        assert isinstance(node.rx.value, param.ReactiveError)
+
+    def test_reactive_error_lifted_call_process_failures(self):
+        failed = rx(1, error_mode='propagate')
+        error = param.ReactiveError(ValueError("x"))
+        failed.rx.value = error
+        node = rx(lambda v: ('saw', v), process_failures=True)(failed)
+        assert node.rx.value == ('saw', error)
+
+        failed.rx.value = 2
+        assert node.rx.value == ('saw', 2)
+
+    def test_reactive_error_lifted_call_process_failures_not_inherited(self):
+        failed = rx(1, error_mode='propagate')
+        error = param.ReactiveError(ValueError("x"))
+        failed.rx.value = error
+        fn = rx(lambda v: ('saw', v), process_failures=True)
+        assert fn.rx.pipe(lambda f: f)(failed).rx.value is error
+
+    def test_reactive_error_lifted_call_keyword_reaches_function(self):
+        def fn(v, process_failures=False):
+            return process_failures
+
+        assert rx(fn)(rx(1), process_failures=True).rx.value is True
+    @pytest.mark.parametrize('shape', ['piped', 'keyword'])
+    @pytest.mark.parametrize('watch_failures', [False, True])
+    def test_reactive_error_process_failures_transform_watch(self, shape, watch_failures):
+        root = rx(1)
+        if shape == 'piped':
+            reader = root.rx.pipe(lambda v: ('saw', v), process_failures=True)
+        else:
+            reader = rx(None).rx.pipe(
+                lambda _, src: ('saw', src), src=root, process_failures=True
+            )
+        assert reader.rx.value == ('saw', 1)
+        items = []
+        reader.rx.watch(items.append, process_failures=watch_failures)
+
+        error_x = param.ReactiveError(ValueError("x"))
+        root.rx.value = error_x
+        error_y = param.ReactiveError(ValueError("y"))
+        root.rx.value = error_y
+        root.rx.value = 2
+        assert items == [('saw', error_x), ('saw', error_y), ('saw', 2)]
+
+    def test_reactive_error_process_failures_transform_ref(self):
+        class P(param.Parameterized):
+            value = param.Parameter(allow_refs=True)
+
+        root = rx(1)
+        reader = root.rx.pipe(lambda v: ('saw', v), process_failures=True)
+        p = P(value=reader)
+        error = param.ReactiveError(ValueError("x"))
+        root.rx.value = error
+        assert p.value == ('saw', error)
 
     def test_reactive_error_label_is_none_by_default(self):
         def fail(value):
@@ -647,6 +782,28 @@ class TestSpecialMethods:
         p.boolean = False
         assert results == ['string', 'foo', 2.1]
 
+    def test_reactive_where_returns_rx(self):
+        assert isinstance(rx(True).rx.where('A', 'B'), rx)
+
+    def test_reactive_where_supports_operators(self):
+        condition = rx(True)
+        expr = 'Mode: ' + condition.rx.where('on', 'off') + '!'
+        assert expr.rx.value == 'Mode: on!'
+        condition.rx.value = False
+        assert expr.rx.value == 'Mode: off!'
+
+    def test_reactive_where_operator_tracks_selected_branch(self):
+        condition, x, y = rx(True), rx(1), rx(2)
+        expr = condition.rx.where(x, y) * 10
+        fired = []
+        expr.rx.watch(fired.append)
+        x.rx.value = 3
+        assert fired == [30]
+        y.rx.value = 4
+        assert fired == [30]
+        condition.rx.value = False
+        assert fired == [30, 40]
+
     def test_reactive_where_composed_argument_watches_selected_branch(self):
         """A composed selector must publish changes to its selected branch."""
         condition, first, second = rx(True), rx(1), rx(2)
@@ -870,6 +1027,49 @@ class TestCloneAndWhen:
         p.param.trigger('event')
         assert integer.rx.value == 4
 
+    @pytest.mark.parametrize('lazy', [False, True])
+    def test_reactive_when_event_before_first_read(self, lazy):
+        state = Parameters(integer=3)
+        calls = []
+
+        def compute(value):
+            calls.append(value)
+            return value * 2
+
+        source = rx(state.param.integer, lazy=lazy).rx.pipe(compute)
+        expr = source.rx.when(state.param.event, initial=None)
+        assert calls == []
+
+        state.integer = 4
+        state.param.trigger('event')
+
+        assert expr.rx.value == 8
+        assert calls == [4]
+
+    def test_reactive_when_event_before_watch_notifies_value(self):
+        state = Parameters(integer=3)
+        expr = rx(state.param.integer).rx.pipe(lambda v: v * 2).rx.when(state.param.event, initial=None)
+        values = []
+        expr.rx.watch(values.append)
+
+        state.integer = 4
+        state.param.trigger('event')
+
+        assert values == [8]
+
+    def test_reactive_when_any_event_dependency_before_first_read(self):
+        class Events(param.Parameterized):
+            integer = param.Integer(default=3)
+            submit = param.Event()
+            reset = param.Event()
+
+        state = Events()
+        expr = rx(state.param.integer).rx.when(state.param.submit, state.param.reset, initial=None)
+
+        state.param.trigger('reset')
+
+        assert expr.rx.value == 3
+
 class TestResolveMethod:
     """``.rx.resolve()``, including nested and recursive resolution."""
 
@@ -1005,6 +1205,77 @@ class TestAwaiting:
         await async_wait_until(lambda: expr.rx.value == 2)
         assert not expr.rx.awaiting
 
+    async def test_reactive_call_async_function(self):
+        async def async_func(value):
+            await asyncio.sleep(0.02)
+            return value + 2
+
+        number = rx(0)
+        expr = rx(async_func)(number)
+
+        assert expr.rx.value is param.Undefined
+        assert expr.rx.awaiting
+        await async_wait_until(lambda: expr.rx.value == 2)
+        assert not expr.rx.awaiting
+
+        number.rx.value = 3
+        assert expr.rx.value == 2
+        assert expr.rx.awaiting
+        await async_wait_until(lambda: expr.rx.value == 5)
+
+    async def test_reactive_call_async_function_downstream(self):
+        async def async_func(value):
+            await asyncio.sleep(0.02)
+            return value + 2
+
+        expr = rx(async_func)(1) * 10
+
+        assert expr.rx.value is param.Undefined
+        await async_wait_until(lambda: expr.rx.value == 30)
+
+    async def test_reactive_call_async_gen_function(self):
+        async def async_gen(value):
+            yield value
+            await asyncio.sleep(0.02)
+            yield value + 1
+
+        expr = rx(async_gen)(1)
+        expr.rx.value
+
+        await async_wait_until(lambda: expr.rx.value == 2)
+        assert not expr.rx.awaiting
+
+    async def test_reactive_call_gen_function(self):
+        def gen(value):
+            yield value
+            yield value + 1
+
+        expr = rx(gen)(1)
+        expr.rx.value
+
+        await async_wait_until(lambda: expr.rx.value == 2)
+
+    async def test_reactive_call_async_method(self):
+        class Fetcher:
+            async def fetch(self, value):
+                await asyncio.sleep(0.02)
+                return f'fetched {value}'
+
+        number = rx(1)
+        expr = rx(Fetcher()).fetch(number)
+
+        assert expr.rx.value is param.Undefined
+        await async_wait_until(lambda: expr.rx.value == 'fetched 1')
+
+        number.rx.value = 2
+        await async_wait_until(lambda: expr.rx.value == 'fetched 2')
+
+    def test_reactive_call_sync_function_resolves_synchronously(self):
+        expr = rx(lambda value: value + 2)(rx(0))
+
+        assert expr.rx.value == 2
+        assert not expr.rx.awaiting
+
     async def test_reactive_awaiting_not_scheduled_until_requested(self):
         """
         Reading awaiting must not itself schedule a resolution, so an expression
@@ -1037,7 +1308,7 @@ class TestAwaiting:
             await asyncio.sleep(0.02)
             return {'value': 42}
 
-        expr = rx(async_func)['value']
+        expr = rx(bind(async_func))['value']
 
         assert expr.rx.value is param.Undefined
         assert expr.rx.awaiting
@@ -1049,7 +1320,7 @@ class TestAwaiting:
             await asyncio.sleep(0.02)
             return {'value': 42}
 
-        source = rx(async_func)
+        source = rx(bind(async_func))
         expr = source[rx('value')]
 
         assert expr.rx.value is param.Undefined
@@ -1092,6 +1363,43 @@ class TestAwaiting:
         src = rx(1)
         b = src.rx.pipe(slow)
         c = rx(combine)(src, b)
+        published = []
+        c.rx.watch(published.append)
+        await async_wait_until(lambda: c.rx.value == (1, ('B', 1)))
+        calls.clear()
+        published.clear()
+
+        src.rx.value = 2
+        await async_wait_until(lambda: c.rx.value == (2, ('B', 2)))
+        await asyncio.sleep(0.05)
+        assert calls == [(2, ('B', 2))]
+        assert published == [(2, ('B', 2))]
+
+    @pytest.mark.parametrize('shape', ['prev', 'prev-via-sync', 'arg-via-sync'])
+    async def test_reactive_diamond_skips_in_flight_async_upstream(self, shape):
+        """
+        An operation must not evaluate with the stale value of an in-flight
+        async node, whether it is the previous node, or upstream of a sync
+        previous node or argument.
+        """
+        async def slow(value):
+            await asyncio.sleep(0.02)
+            return ('B', value)
+
+        calls = []
+
+        def combine(b, value):
+            calls.append((value, b))
+            return (value, b)
+
+        src = rx(1)
+        b = src.rx.pipe(slow)
+        if shape == 'prev':
+            c = b.rx.pipe(combine, src)
+        elif shape == 'prev-via-sync':
+            c = b.rx.pipe(lambda v: v).rx.pipe(combine, src)
+        else:
+            c = rx(combine)(b.rx.pipe(lambda v: v), src)
         published = []
         c.rx.watch(published.append)
         await async_wait_until(lambda: c.rx.value == (1, ('B', 1)))
@@ -1164,7 +1472,7 @@ class TestAwaiting:
             await asyncio.sleep(0.02)
             return 2
 
-        expr = rx(async_func) + 2
+        expr = rx(bind(async_func)) + 2
 
         assert expr.rx.value is param.Undefined
         assert expr.rx.awaiting
@@ -1193,7 +1501,7 @@ class TestAwaiting:
             time.sleep(0.1)
             yield 2
 
-        expr = rx(gen) + 100
+        expr = rx(bind(gen)) + 100
 
         assert expr.rx.value is param.Undefined
         assert expr.rx.awaiting
@@ -1243,7 +1551,7 @@ class TestAwaiting:
             return
             yield  # pragma: no cover
 
-        expr = rx(gen) + 100
+        expr = rx(bind(gen)) + 100
 
         assert expr.rx.value is param.Undefined
         assert expr.rx.awaiting
@@ -2950,7 +3258,7 @@ class TestGeneratorsAndAsyncFunctions:
             await asyncio.sleep(0.02)
             return 2
 
-        async_rx = rx(async_func, lazy=lazy) + 2
+        async_rx = rx(bind(async_func), lazy=lazy) + 2
         assert async_rx.rx.value is param.Undefined
         await async_wait_until(lambda: async_rx.rx.value == 4)
 
@@ -2970,7 +3278,7 @@ class TestGeneratorsAndAsyncFunctions:
             time.sleep(0.05)
             yield 2
 
-        rxgen = rx(gen)
+        rxgen = rx(bind(gen))
         assert rxgen.rx.value is param.Undefined
         await async_wait_until(lambda: rxgen.rx.value == 1, interval=10)
         await async_wait_until(lambda: rxgen.rx.value == 2)
@@ -2985,7 +3293,7 @@ class TestGeneratorsAndAsyncFunctions:
             time.sleep(0.05)
             yield 2
 
-        rxgen = rx(gen)
+        rxgen = rx(bind(gen))
         assert rxgen.rx.value is param.Undefined
         await async_wait_until(lambda: rxgen.rx.value == 1, interval=10)
         await asyncio.sleep(0.1)
@@ -3065,7 +3373,7 @@ class TestGeneratorsAndAsyncFunctions:
             await asyncio.sleep(0.05)
             yield 2
 
-        rxgen = rx(gen)
+        rxgen = rx(bind(gen))
         assert rxgen.rx.value is param.Undefined
         await async_wait_until(lambda: rxgen.rx.value == 1, interval=10)
         await async_wait_until(lambda: rxgen.rx.value == 2)
@@ -3080,7 +3388,7 @@ class TestGeneratorsAndAsyncFunctions:
             await asyncio.sleep(0.05)
             yield 2
 
-        rxgen = rx(gen)
+        rxgen = rx(bind(gen))
         assert rxgen.rx.value is param.Undefined
         await async_wait_until(lambda: rxgen.rx.value == 1, interval=10)
         await asyncio.sleep(0.1)
@@ -3182,6 +3490,78 @@ class TestAsyncNotificationSemantics:
         irx.rx.value = 2
         assert items == [12]
         await async_wait_until(lambda: items == [12, 14])
+
+    async def test_reactive_async_downstream_watchers_hear_landing_started_upstream(self):
+        irx = rx(1)
+        async_rx = irx.rx.pipe(mul_slowly)
+        child = async_rx + 10
+        grandchild = child.rx.pipe(lambda v: v * 10)
+        distinct = async_rx.rx.distinct()
+        direct, children, grandchildren, distincts = [], [], [], []
+        async_rx.rx.watch(direct.append, onlychanged=False)
+        child.rx.watch(children.append, onlychanged=False)
+        grandchild.rx.watch(grandchildren.append, onlychanged=False)
+        distinct.rx.watch(distincts.append, onlychanged=False)
+
+        assert async_rx.rx.value is param.Undefined
+        await async_wait_until(lambda: grandchildren == [120])
+        assert direct == [2]
+        assert children == [12]
+        assert distincts == [2]
+
+        irx.rx.value = 2
+        await async_wait_until(lambda: grandchildren == [120, 140])
+        await asyncio.sleep(0.05)
+        assert direct == [2, 4]
+        assert children == [12, 14]
+        assert grandchildren == [120, 140]
+        assert distincts == [2, 4]
+
+    async def test_reactive_async_copy_waiting_on_first_landing_not_woken_again(self):
+        async_rx = rx(1).rx.pipe(mul_slowly)
+        child = async_rx + 10
+        items = []
+        child.rx.watch(items.append, onlychanged=False)
+        assert child.rx.value is param.Undefined
+
+        copy = child._prev
+        resolves = []
+        resolve = copy._lazy_resolve
+        copy._lazy_resolve = lambda *args: (resolves.append(args), resolve(*args))[1]
+
+        await async_wait_until(lambda: items == [12])
+        await asyncio.sleep(0.05)
+        assert resolves == []
+        assert items == [12]
+
+    async def test_reactive_async_disposed_child_copy_not_woken(self):
+        async_rx = rx(1).rx.pipe(mul_slowly)
+        async_rx.rx.watch(lambda v: None)
+        child = async_rx + 1
+        copy = child._prev
+        resolves = []
+        resolve = copy._lazy_resolve
+        copy._lazy_resolve = lambda *args: (resolves.append(args), resolve(*args))[1]
+        child.rx.dispose()
+
+        assert async_rx.rx.value is param.Undefined
+        await asyncio.sleep(0.05)
+        assert resolves == []
+
+    async def test_reactive_async_downstream_hears_failed_landing_started_upstream(self):
+        async def fail_slowly(value):
+            await asyncio.sleep(0.02)
+            raise ValueError("boom")
+
+        async_rx = rx(1, error_mode='propagate').rx.pipe(fail_slowly)
+        child = async_rx.rx.pipe(lambda v: ('saw', v), process_failures=True)
+        items = []
+        child.rx.watch(items.append, process_failures=True)
+
+        assert async_rx.rx.value is param.Undefined
+        await async_wait_until(lambda: len(items) == 1)
+        assert items[0][0] == 'saw'
+        assert isinstance(items[0][1], param.ReactiveError)
 
     async def test_reactive_async_downstream_not_computed_while_awaiting(self):
         computed = []
@@ -3795,9 +4175,117 @@ class TestMiscellaneous:
 
     def test_reactive_lazy_get_value_attributeerror(self):
         x = rx(1, lazy=True)
+        with pytest.raises(AttributeError, match="'rx' object has no attribute 'value'"):
+            x.value
+
+    def test_reactive_lazy_derived_get_value_attributeerror_on_read(self):
+        x = rx(1, lazy=True) + 1
         xv = x.value
         with pytest.raises(AttributeError, match="'int' object has no attribute 'value'"):
             xv.rx.value
+
+class TestLazy:
+    """Behaviour specific to ``lazy=True`` expressions."""
+
+    async def test_reactive_lazy_call_async_function(self):
+        async def async_func(value):
+            await asyncio.sleep(0.01)
+            return value + 2
+
+        expr = rx(async_func, lazy=True)(1) * 10
+        assert expr.rx.value is param.Undefined
+        await async_wait_until(lambda: expr.rx.value == 30)
+
+    @pytest.mark.parametrize('kind', ['sync', 'async'])
+    async def test_reactive_lazy_call_generator_function(self, kind):
+        if kind == 'sync':
+            def gen(value):
+                yield value
+                yield value + 1
+        else:
+            async def gen(value):
+                yield value
+                await asyncio.sleep(0.01)
+                yield value + 1
+
+        expr = rx(gen, lazy=True)(1)
+        expr.rx.value
+        await async_wait_until(lambda: expr.rx.value == 2)
+
+    @pytest.mark.parametrize('method', ['instance', 'static', 'class', 'partialmethod', 'partial'])
+    async def test_reactive_lazy_call_async_method(self, method):
+        async def triple(v):
+            return v * 3
+
+        class Obj:
+            def __init__(self):
+                self.partial = functools.partial(triple)
+
+            async def instance(self, v):
+                return v * 3
+
+            @staticmethod
+            async def static(v):
+                return v * 3
+
+            @classmethod
+            async def klass(cls, v):
+                return v * 3
+
+            async def _scaled(self, v, factor):
+                return v * factor
+
+            partialmethod = functools.partialmethod(_scaled, factor=3)
+
+        name = 'klass' if method == 'class' else method
+        expr = getattr(rx(Obj(), lazy=True), name)(2)
+        assert expr._is_async
+        expr.rx.value
+        await async_wait_until(lambda: expr.rx.value == 6)
+
+    def test_reactive_lazy_missing_attribute_on_known_value(self):
+        expr = rx('abc', lazy=True)
+        assert hasattr(expr, 'upper')
+        assert not hasattr(expr, 'not_an_attribute')
+
+    def test_reactive_lazy_attribute_via_getattr_hook_is_deferred(self):
+        class Dynamic:
+            def __getattr__(self, name):
+                return name
+
+        assert rx(Dynamic(), lazy=True).anything.rx.value == 'anything'
+
+    @pytest.mark.parametrize('ufunc', NUMPY_UFUNCS)
+    def test_reactive_lazy_numpy_reduction(self, ufunc):
+        np = pytest.importorskip("numpy")
+        ufunc = getattr(np, ufunc)
+        assert ufunc(rx([1, 2, 3], lazy=True)).rx.value == ufunc([1, 2, 3])
+
+    def test_reactive_lazy_callback_resolves(self):
+        src = rx(1, lazy=True)
+        expr = src * 10
+        cb = expr._callback
+        assert cb() == 10
+        src.rx.value = 3
+        assert cb() == 30
+
+    def test_reactive_lazy_accessor_without_predicate(self, clean_accessors):
+        calls = []
+        rx.register_accessor('my_accessor', lambda node: 'accessor-value')
+        expr = rx(1, lazy=True).rx.pipe(lambda v: calls.append(v) or v)
+        assert expr.my_accessor == 'accessor-value'
+        assert calls == []
+        assert 'my_accessor' in dir(expr)
+
+    def test_reactive_lazy_accessor_predicate(self, clean_accessors):
+        rx.register_accessor(
+            'my_accessor', lambda node: 'accessor-value', predicate=lambda v: isinstance(v, int)
+        )
+        assert rx(1, lazy=True).my_accessor == 'accessor-value'
+        assert (rx(1, lazy=True) + 1).my_accessor == 'accessor-value'
+        with pytest.raises(AttributeError):
+            rx('a', lazy=True).my_accessor
+
 
 class TestGarbageCollection:
     """Triggering once and garbage collection of derived nodes."""
@@ -4630,12 +5118,171 @@ class TestOverrides:
 
     def test_reactive_overrides_rejects_unknown_input(self):
         n = rx(10).rx.pipe(lambda value, factor: value * factor, 5, factor=rx(2))
-        with pytest.raises(KeyError, match="positional indices 0-1 and keywords 'factor'"):
+        with pytest.raises(KeyError, match=r"positional indices 0-1 \('value' is 0\) and keywords 'factor'"):
             n.rx.overrides['unknown'] = 1
         with pytest.raises(KeyError, match="not an input of this node"):
             n.rx.overrides[2] = 1
         with pytest.raises(KeyError):
             n.rx.overrides['factor']
+
+    def test_reactive_overrides_positional_input_by_name(self):
+        def price(cell, fx, qty=1):
+            return cell * fx * qty
+
+        n = rx(10).rx.pipe(price, rx(2), qty=rx(3))
+        assert list(n.rx.inputs()) == [0, 1, 'qty']
+        n.rx.overrides['cell'] = 1
+        n.rx.overrides['fx'] = 5
+        assert n.rx.value == 15
+        assert dict(n.rx.overrides) == {0: 1, 1: 5}
+        assert 'cell' in n.rx.overrides
+        assert n.rx.overrides['fx'] == 5
+
+        n.rx.overrides[0] = 2
+        assert n.rx.overrides['cell'] == 2
+        del n.rx.overrides['cell']
+        del n.rx.overrides[1]
+        assert n.rx.value == 60
+        assert dict(n.rx.overrides) == {}
+
+    def test_reactive_overrides_no_name_for_call_input(self):
+        n = rx(lambda cell, fx: cell * fx)(rx(10), rx(2))
+        with pytest.raises(KeyError, match="not an input of this node"):
+            n.rx.overrides['fx'] = 3
+
+    def test_reactive_overrides_kwargs_view_rejects_positional_name(self):
+        n = rx(10).rx.pipe(lambda cell, fx: cell * fx, rx(2))
+        with pytest.raises(KeyError, match=r"'cell' names positional input 0; use overrides\['cell'\] or overrides.args\[0\]"):
+            n.rx.overrides.kwargs['cell'] = 1
+        with pytest.raises(KeyError, match="'fx' names positional input 1"):
+            n.rx.overrides.kwargs = {'fx': 1}
+        assert dict(n.rx.overrides) == {}
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="Annotations are evaluated lazily from 3.14")
+    def test_reactive_overrides_unresolvable_annotation(self):
+        def scale(cell: Undefined, fx: int):  # noqa: F821
+            return cell * fx
+
+        n = rx(10).rx.pipe(scale, 2)
+        assert n.rx.value == 20
+        n.rx.overrides['fx'] = 3
+        assert n.rx.value == 30
+        assert n.rx.overrides['fx'] == 3
+
+    def test_reactive_overrides_unreadable_signature(self):
+        class Scale:
+            @property
+            def __signature__(self):
+                raise RuntimeError
+
+            def __call__(self, cell, fx):
+                return cell * fx
+
+        n = rx(10).rx.pipe(Scale(), 2)
+        assert n.rx.value == 20
+        with pytest.raises(KeyError, match="not an input of this node"):
+            n.rx.overrides['fx'] = 3
+
+    def test_reactive_overrides_no_name_for_positional_only_or_var_positional(self):
+        def positional_only(cell, /, fx):
+            return cell * fx
+
+        def var_positional(cell, *rest):
+            return cell * sum(rest)
+
+        n = rx(10).rx.pipe(positional_only, rx(2))
+        n.rx.overrides['fx'] = 3
+        assert n.rx.value == 30
+        with pytest.raises(KeyError, match="not an input of this node"):
+            n.rx.overrides['cell'] = 1
+
+        n = rx(10).rx.pipe(var_positional, rx(2))
+        n.rx.overrides['cell'] = 1
+        assert n.rx.value == 2
+        with pytest.raises(KeyError, match="not an input of this node"):
+            n.rx.overrides['rest'] = 1
+
+    def test_reactive_overrides_no_name_for_operator_or_method(self):
+        with pytest.raises(KeyError, match="not an input of this node"):
+            (rx(1) + rx(2)).rx.overrides['a'] = 1
+        with pytest.raises(KeyError, match="not an input of this node"):
+            rx('abc').replace('a', 'b').rx.overrides['old'] = 'c'
+
+    def test_reactive_overrides_no_name_for_internal_wrapper(self):
+        r = round(rx(1.2345), 2)
+        with pytest.raises(KeyError, match="not an input of this node"):
+            r.rx.overrides['ndigits'] = 1
+
+        m = rx([1, 2]).rx.map(lambda x, off: x + off, rx(10))
+        for name in ('vs', 'off'):
+            with pytest.raises(KeyError, match="not an input of this node"):
+                m.rx.overrides[name] = 0
+
+        d = rx(1).rx.distinct()
+        with pytest.raises(KeyError, match="not an input of this node"):
+            d.rx.overrides['new'] = 5
+
+        b = rx(1).rx.buffer(2)
+        with pytest.raises(KeyError, match="not an input of this node"):
+            b.rx.overrides['n'] = 3
+
+        for expr in (rx(1).rx.and_(rx(2)), rx(0).rx.or_(rx(2))):
+            for name in ('obj', 'other'):
+                with pytest.raises(KeyError, match="not an input of this node"):
+                    expr.rx.overrides[name] = 0
+
+    def test_reactive_overrides_key_error_lists_names(self):
+        def price(cell, fx, qty=1):
+            return cell * fx * qty
+
+        n = rx(10).rx.pipe(price, rx(2), qty=rx(3))
+        with pytest.raises(KeyError, match=r"0-1 \('cell' is 0, 'fx' is 1\) and keywords 'qty'"):
+            n.rx.overrides['nope'] = 1
+
+    def test_reactive_overrides_name_and_index_for_same_input(self):
+        n = rx(10).rx.pipe(lambda cell, fx: cell * fx, rx(2))
+        n.rx.overrides.update({'cell': 1, 0: 2})
+        assert dict(n.rx.overrides) == {0: 2}
+        assert n.rx.value == 4
+
+    def test_reactive_overrides_name_for_partial_and_bound_method(self):
+        def price(rate, cell, fx):
+            return rate * cell * fx
+
+        n = rx(10).rx.pipe(functools.partial(price, 2), rx(3))
+        n.rx.overrides['fx'] = 5
+        assert dict(n.rx.overrides) == {1: 5}
+        assert n.rx.value == 100
+
+        class Pricer:
+            def price(self, cell, fx):
+                return cell * fx
+
+        n = rx(10).rx.pipe(Pricer().price, rx(3))
+        n.rx.overrides['cell'] = 2
+        assert dict(n.rx.overrides) == {0: 2}
+        assert n.rx.value == 6
+
+    def test_reactive_overrides_name_with_kwargs_absorbed_keyword(self):
+        def price(cell, fx, **extra):
+            return cell * fx + sum(extra.values())
+
+        n = rx(10).rx.pipe(price, rx(2), bonus=rx(1))
+        n.rx.overrides['bonus'] = 5
+        n.rx.overrides['fx'] = 3
+        assert dict(n.rx.overrides) == {'bonus': 5, 1: 3}
+        assert n.rx.value == 35
+
+    def test_reactive_overrides_mapping_helpers_accept_name(self):
+        n = rx(10).rx.pipe(lambda cell, fx: cell * fx, rx(2))
+        assert n.rx.overrides.get('cell') is None
+        assert n.rx.overrides.setdefault('cell', 3) == 3
+        assert n.rx.overrides.setdefault('cell', 4) == 3
+        assert n.rx.overrides.get('cell') == 3
+        assert n.rx.value == 6
+        assert n.rx.overrides.pop('cell') == 3
+        assert dict(n.rx.overrides) == {}
+        assert n.rx.value == 20
 
     def test_reactive_overrides_rejects_unsupported_key(self):
         n = rx(10).rx.pipe(lambda value, factor: value * factor, factor=rx(2))
@@ -5982,6 +6629,28 @@ class TestCollect:
         )
         assert not collected.rx.awaiting
 
+    async def test_reactive_collect_partial_results_reach_downstream_nodes_and_refs(self):
+        async def delayed(v, delay):
+            await asyncio.sleep(delay)
+            return v
+
+        class Members(param.Parameterized):
+            values = param.List(default=[], allow_refs=True)
+
+        a = rx(1).rx.pipe(delayed, delay=0.05)
+        b = rx(2).rx.pipe(delayed, delay=0.25)
+        listed = collect(a, b).args.rx.pipe(list)
+        members = Members(values=listed)
+
+        node_values, param_values = [], []
+        listed.rx.watch(node_values.append)
+        members.param.watch(lambda e: param_values.append(e.new), 'values')
+        listed.rx.value
+
+        expected = [[1, param.Undefined], [1, 2]]
+        await async_wait_until(lambda: node_values == expected[:1] and param_values == expected[:1], interval=10)
+        await async_wait_until(lambda: node_values == expected and param_values == expected, interval=10)
+
     def test_reactive_collect_returns_a_namedtuple_of_args_and_kwargs(self):
         a, b = rx(1), rx(2)
         collected = collect(a, b, c=rx(3))
@@ -6127,6 +6796,25 @@ class TestCollect:
         assert combined.rx.awaiting
 
         await async_wait_until(lambda: combined.rx.value == (1, 2))
+
+    @pytest.mark.parametrize('kind', ['pipe', 'bind'])
+    async def test_reactive_collect_partial_results_from_async_inputs(self, kind):
+        async def delayed(v, delay):
+            await asyncio.sleep(delay)
+            return v
+
+        def make(v, delay):
+            if kind == 'pipe':
+                return rx(v).rx.pipe(delayed, delay=delay)
+            return param.bind(delayed, rx(v), delay).rx()
+
+        collected = collect(make(1, 0.05), make(2, 0.25))
+        values = []
+        collected.rx.watch(lambda v: values.append(v.args))
+        collected.rx.value
+
+        await async_wait_until(lambda: values == [(1, param.Undefined)], interval=10)
+        await async_wait_until(lambda: values == [(1, param.Undefined), (1, 2)], interval=10)
 
 
 class TestDistinct:
@@ -6384,6 +7072,20 @@ class TestSkipSiblingArguments:
 
         assert out.rx.value == 21
 
+    def test_bound_ref_sibling_does_not_leave_pipe_stale(self):
+        class P(param.Parameterized):
+            x = param.Parameter(allow_refs=True)
+
+        src = rx(1)
+        p = P(x=param.bind(lambda v: ('B', v), src))
+        out = src.rx.pipe(lambda sv, xv: (sv, xv), p.param.x.rx())
+        out.rx.watch(lambda v: None)
+        assert out.rx.value == (1, ('B', 1))
+
+        src.rx.value = 2
+
+        assert out.rx.value == (2, ('B', 2))
+
     def test_literal_list_after_distinct_does_not_recompute_or_notify(self):
         pd = pytest.importorskip('pandas')
         calls, events = [], []
@@ -6460,3 +7162,286 @@ class TestSkipSiblingArguments:
         sibling.rx.value = 20
 
         assert out.rx.value == 21
+
+
+class TestBatch:
+
+    def test_batch_references_follow_every_written_cell(self):
+        class Follower(param.Parameterized):
+            out_a = param.Parameter(allow_refs=True)
+            out_b = param.Parameter(allow_refs=True)
+
+        a, b = rx(None), rx(None)
+        follower = Follower(out_a=a, out_b=b)
+
+        with batch():
+            a.rx.value = 1
+            b.rx.value = 2
+        assert (follower.out_a, follower.out_b) == (1, 2)
+
+        with batch():
+            a.rx.value = 3
+            b.rx.value = 4
+        assert (follower.out_a, follower.out_b) == (3, 4)
+
+    def test_batch_read_answers_the_latest_write(self):
+        source = rx(1)
+        doubled = source.rx.pipe(lambda v: v * 2)
+        assert doubled.rx.value == 2
+
+        with batch():
+            source.rx.value = 5
+            assert (source.rx.value, doubled.rx.value) == (5, 10)
+
+    def test_batch_still_defers_watchers(self):
+        source = rx(1)
+        doubled = source.rx.pipe(lambda v: v * 2)
+        calls = []
+        doubled.rx.watch(calls.append)
+
+        with batch():
+            source.rx.value = 5
+            assert doubled.rx.value == 10
+            assert calls == []
+        assert calls == [10]
+
+    def test_batch_read_answers_the_latest_write_to_an_operand(self):
+        x, y = rx(1), rx(10)
+        total = x + y
+        assert total.rx.value == 11
+
+        with batch():
+            y.rx.value = 20
+            assert total.rx.value == 21
+
+    def test_batch_read_answers_the_latest_write_to_a_parameter(self):
+        class P(param.Parameterized):
+            v = param.Number(default=1)
+
+        p = P()
+        expr = rx(1) * p.param.v
+        assert expr.rx.value == 1
+
+        with batch():
+            p.v = 3
+            assert expr.rx.value == 3
+
+    def test_batch_read_answers_the_latest_write_to_an_override(self):
+        override = rx(1)
+        expr = rx(10) * rx(0)
+        expr.rx.overrides[1] = override
+        assert expr.rx.value == 10
+
+        with batch():
+            override.rx.value = 2
+            assert expr.rx.value == 20
+        assert expr.rx.value == 20
+
+    def test_batch_still_defers_override_watchers(self):
+        override = rx(1)
+        expr = rx(10) * rx(0)
+        expr.rx.overrides[1] = override
+        calls = []
+        expr.rx.watch(calls.append)
+
+        with batch():
+            override.rx.value = 2
+            assert expr.rx.value == 20
+            assert calls == []
+        assert calls == [20]
+
+    def test_discard_events_still_invalidates(self):
+        class P(param.Parameterized):
+            x = param.Number(default=1)
+
+        p = P()
+        doubled = p.param.x.rx() * 2
+        calls = []
+        doubled.rx.watch(calls.append)
+        assert doubled.rx.value == 2
+
+        with param.discard_events(p):
+            p.x = 7
+        assert doubled.rx.value == 14
+        assert calls == []
+
+    @staticmethod
+    def _write_xy(spelling, src, x, y):
+        if spelling == 'update':
+            src.param.update(x=x, y=y)
+            return
+        ctx = batch() if spelling == 'batch' else param.parameterized.batch_call_watchers(src)
+        with ctx:
+            src.x = x
+            src.y = y
+
+    @staticmethod
+    def _override_follower():
+        class Src(param.Parameterized):
+            x = param.Number(default=1)
+            y = param.Number(default=10)
+
+        class Follower(param.Parameterized):
+            out = param.Parameter(allow_refs=True)
+
+        src = Src()
+        expr = rx(0) + src.param.y
+        expr.rx.overrides[0] = src.param.x
+        follower = Follower(out=expr)
+        seen = []
+        follower.param.watch(lambda e: seen.append(e.new), 'out')
+        return src, expr, seen
+
+    @pytest.mark.parametrize('spelling', ['update', 'batch_call_watchers', 'batch'])
+    def test_batched_write_notifies_parameter_reference_once(self, spelling):
+        class Src(param.Parameterized):
+            x = param.Number(default=1)
+            y = param.Number(default=10)
+
+        class Follower(param.Parameterized):
+            out = param.Parameter(allow_refs=True)
+
+        src = Src()
+        follower = Follower(out=src.param.x.rx() + src.param.y)
+        seen = []
+        follower.param.watch(lambda e: seen.append(e.new), 'out')
+
+        self._write_xy(spelling, src, 2, 20)
+        assert seen == [22]
+
+    @pytest.mark.parametrize('spelling', ['update', 'batch_call_watchers', 'batch'])
+    def test_batched_write_notifies_override_reference_once(self, spelling):
+        src, expr, seen = self._override_follower()
+
+        self._write_xy(spelling, src, 2, 20)
+        assert seen == [22]
+        assert expr.rx.value == 22
+
+    @pytest.mark.parametrize('spelling', ['batch_call_watchers', 'batch'])
+    def test_batched_read_answers_the_latest_write_to_an_override(self, spelling):
+        src, expr, seen = self._override_follower()
+        ctx = batch() if spelling == 'batch' else param.parameterized.batch_call_watchers(src)
+
+        with ctx:
+            src.x = 2
+            assert expr.rx.value == 12
+            assert seen == []
+        assert seen == [12]
+
+    def test_discard_events_still_invalidates_an_override_without_notifying(self):
+        src, expr, seen = self._override_follower()
+
+        with param.discard_events(src):
+            src.x = 5
+        assert expr.rx.value == 15
+        assert seen == []
+
+
+class _AnnotatedRx(rx):
+
+    @property
+    def annotation(self):
+        return 'annotation'
+
+    def describe(self):
+        return 'described'
+
+
+class TestSubclassAttributes:
+    """Names defined on an ``rx`` subclass are read without resolving the node."""
+
+    def _dirty_node(self):
+        calls = []
+
+        def fn(x):
+            calls.append(x)
+            return x
+
+        src = _AnnotatedRx(1)
+        node = src.rx.pipe(fn)
+        src.rx.value = 2
+        assert node._dirty
+        return node, calls
+
+    def test_property_read_does_not_resolve_dirty_node(self):
+        node, calls = self._dirty_node()
+
+        assert node.annotation == 'annotation'
+        assert calls == []
+        assert node._dirty
+
+    def test_method_read_does_not_resolve_dirty_node(self):
+        node, calls = self._dirty_node()
+
+        assert node.describe() == 'described'
+        assert calls == []
+
+    def test_hasattr_does_not_resolve_dirty_node(self):
+        node, calls = self._dirty_node()
+
+        assert hasattr(node, 'annotation')
+        assert hasattr(node, 'describe')
+        assert calls == []
+
+    def test_classmethod_read_does_not_resolve_dirty_node(self):
+        node, calls = self._dirty_node()
+
+        assert node.register_accessor == _AnnotatedRx.register_accessor
+        assert calls == []
+
+    def test_value_attribute_still_resolves_dirty_node(self):
+        node, calls = self._dirty_node()
+
+        assert node.real.rx.value == 2
+        assert calls == [2]
+
+    def test_lazy_node_returns_property_value_not_clone(self):
+        node = _AnnotatedRx(1, lazy=True)
+
+        annotation = node.annotation
+        described = node.describe()
+        assert not isinstance(annotation, rx)
+        assert not isinstance(described, rx)
+        assert annotation == 'annotation'
+        assert described == 'described'
+
+    def test_lazy_node_still_defers_value_attribute(self):
+        node = _AnnotatedRx('abc', lazy=True)
+
+        upper = node.upper()
+        assert isinstance(upper, _AnnotatedRx)
+        assert upper.rx.value == 'ABC'
+
+    def test_value_method_still_proxies(self):
+        node = rx('abc')
+
+        assert node.upper().rx.value == 'ABC'
+
+    def test_value_attribute_of_object_still_proxies(self):
+        class Obj:
+            attr = 'value'
+
+        node = rx(Obj())
+
+        assert node.attr.rx.value == 'value'
+
+    def test_disposed_node_raises_on_property_read(self):
+        node, _ = self._dirty_node()
+        node.rx.dispose()
+
+        with pytest.raises(RuntimeError, match='disposed'):
+            node.annotation
+
+    def test_accessor_predicate_sees_resolved_value_on_dirty_node(self, clean_accessors):
+        seen = []
+
+        def predicate(value):
+            seen.append(value)
+            return True
+
+        rx.register_accessor('my_accessor', lambda node: 'accessor-value', predicate=predicate)
+        node, calls = self._dirty_node()
+
+        assert node.my_accessor == 'accessor-value'
+        assert seen == [2]
+        assert calls == [2]

@@ -84,6 +84,7 @@ from .parameters import (
     Dict,
     Array,
     DataFrame,
+    DataFrameLike,
     Series,
     Path,
     Filename,
@@ -100,6 +101,7 @@ from .parameters import (
     Event,
 )
 from .reactive import ReactiveError, bind, collect, current_node, rx
+from .typed import Field, Model
 from ._utils import (
     descendents,
     concrete_descendents,
@@ -166,6 +168,7 @@ __all__ = (
     'Composite',
     'DEBUG',
     'DataFrame',
+    'DataFrameLike',
     'Date',
     'DateRange',
     'Dict',
@@ -173,6 +176,7 @@ __all__ = (
     'ERROR',
     'ReactiveError',
     'Event',
+    'Field',
     'FileSelector',
     'Filename',
     'Foldername',
@@ -184,6 +188,7 @@ __all__ = (
     'ListProxy',
     'ListSelector',
     'Magnitude',
+    'Model',
     'MultiFileSelector',
     'Number',
     'NumericTuple',
